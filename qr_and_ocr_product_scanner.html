@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>Сканер товара (QR + OCR) — сохраняется на телефоне</title>
+  <style>
+    :root{--accent:#0b84ff;--bg:#0f1720;--card:#0b1220;--glass:rgba(255,255,255,0.03)}
+    html,body{height:100%;margin:0;font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,"Helvetica Neue",Arial}
+    body{background:linear-gradient(180deg,#071025 0%, #061427 100%);color:#e6eef8;display:flex;flex-direction:column;align-items:center;padding:12px}
+    .app{width:100%;max-width:980px}
+    header{display:flex;gap:12px;align-items:center;justify-content:space-between;margin-bottom:12px}
+    h1{font-size:18px;margin:0}
+    .controls{display:flex;gap:8px;flex-wrap:wrap}
+    button{background:var(--accent);border:0;padding:8px 12px;border-radius:10px;color:white;font-weight:600}
+    button.secondary{background:transparent;border:1px solid rgba(255,255,255,0.06)}
+    .camera-wrap{position:relative;background:var(--card);border-radius:12px;padding:8px;display:flex;gap:8px}
+    video{width:100%;height:360px;border-radius:8px;background:#000;object-fit:cover}
+    canvas{display:none}
+    .panel{margin-top:12px;background:var(--card);border-radius:12px;padding:12px}
+    label{display:block;font-size:13px;color:#9fb0d3;margin-bottom:6px}
+    .row{display:flex;gap:8px;align-items:center}
+    input,select,textarea{padding:8px;border-radius:8px;border:1px solid rgba(255,255,255,0.04);background:transparent;color:inherit;width:100%}
+    .saved-list{max-height:260px;overflow:auto;margin-top:8px}
+    .item{padding:8px;border-radius:8px;margin-bottom:8px;background:var(--glass);display:flex;justify-content:space-between;align-items:center}
+    .item .meta{display:flex;flex-direction:column}
+    .muted{font-size:12px;color:#9fb0d3}
+    .small{font-size:13px}
+    .actions{display:flex;gap:6px}
+    a.link{color:var(--accent);text-decoration:underline}
+    footer{margin-top:12px;text-align:center;color:#9fb0d3;font-size:13px}
+    @media (max-width:600px){video{height:260px}}
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <h1>Сканер товара — QR & OCR (сохранение на телефоне)</h1>
+      <div class="controls">
+        <button id="mode-qr">Сканировать QR</button>
+        <button id="mode-ocr" class="secondary">Распознать текст (OCR)</button>
+        <button id="export" class="secondary">Экспорт .txt</button>
+        <button id="clearAll" class="secondary">Очистить всё</button>
+      </div>
+    </header>
+
+    <section class="camera-wrap">
+      <video id="video" playsinline></video>
+      <canvas id="canvas"></canvas>
+    </section>
+
+    <div class="panel">
+      <div class="row" style="gap:12px">
+        <div style="flex:1">
+          <label>Найденный / введённый товар</label>
+          <input id="name" placeholder="Название товара" />
+        </div>
+        <div style="width:160px">
+          <label>ID</label>
+          <input id="id" placeholder="12345" />
+        </div>
+        <div style="width:160px">
+          <label>Цена</label>
+          <input id="price" placeholder="123.45" />
+        </div>
+        <div style="width:120px;display:flex;align-items:flex-end">
+          <button id="saveBtn">Сохранить</button>
+        </div>
+      </div>
+
+      <div style="margin-top:12px;display:flex;gap:8px;align-items:center">
+        <input id="search" placeholder="Поиск по имени или ID" />
+        <button id="scanFind" class="secondary">Найти камерой (OCR/QR)</button>
+      </div>
+
+      <div class="saved-list" id="list"></div>
+    </div>
+
+    <footer>
+      Данные хранятся локально в браузере телефона (localStorage). Откройте меню экспорта, чтобы сохранить .txt на устройстве.
+    </footer>
+  </div>
+
+  <!-- Библиотеки: qr-scanner (легкий и быстрый) и tesseract.js для OCR -->
+  <script src="https://unpkg.com/qr-scanner@1.4.2/qr-scanner.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@v2.1.5/dist/tesseract.min.js"></script>
+  <script>
+    // Настройки
+    const STORAGE_KEY = 'products_db_v1';
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const modeQrBtn = document.getElementById('mode-qr');
+    const modeOcrBtn = document.getElementById('mode-ocr');
+    const saveBtn = document.getElementById('saveBtn');
+    const nameInput = document.getElementById('name');
+    const idInput = document.getElementById('id');
+    const priceInput = document.getElementById('price');
+    const listEl = document.getElementById('list');
+    const exportBtn = document.getElementById('export');
+    const clearAllBtn = document.getElementById('clearAll');
+    const searchInput = document.getElementById('search');
+    const scanFindBtn = document.getElementById('scanFind');
+
+    let currentMode = 'qr'; // 'qr' or 'ocr'
+    let qrScanner = null;
+    let stream = null;
+
+    // Инициализация камеры и qr-scanner
+    async function startCamera() {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+        video.srcObject = stream;
+        await video.play();
+        canvas.width = video.videoWidth || 640;
+        canvas.height = video.videoHeight || 480;
+        if (!qrScanner) {
+          qrScanner = new QrScanner(video, result => onQrResult(result), { highlightScanRegion: true });
+        }
+        if (currentMode === 'qr') qrScanner.start();
+      } catch (e) {
+        alert('Не удалось получить доступ к камере: ' + e.message + '\n
+Проверьте разрешения в браузере.');
+      }
+    }
+
+    function stopCamera() {
+      try {
+        if (qrScanner) qrScanner.stop();
+        if (stream) {
+          stream.getTracks().forEach(t => t.stop());
+          stream = null;
+        }
+      } catch (e) { console.warn(e) }
+    }
+
+    function onQrResult(result) {
+      // Попробуем разобрать JSON, иначе парсим текстово
+      let text = result.data || result;
+      let parsed = parseProductText(text);
+      if (parsed) {
+        fillInputs(parsed);
+        showToast('QR: найдено ' + (parsed.name || parsed.id || 'товар'));
+      } else {
+        // если не получилось, заполним raw
+        nameInput.value = text;
+        showToast('QR: найден текст (сохраните вручную если нужно)');
+      }
+    }
+
+    function parseProductText(text) {
+      if (!text) return null;
+      text = text.trim();
+      // Попытка JSON
+      try {
+        const j = JSON.parse(text);
+        return { id: j.id || j.ID || j.sku || j.code || '', name: j.name || j.title || j.product || '', price: j.price || j.cost || '' };
+      } catch (_) {}
+      // Попытка парсинга вида id:123;name:abc;price:12
+      const obj = {};
+      const pairs = text.split(/[;|\n|\\|,]/).map(s => s.trim()).filter(Boolean);
+      pairs.forEach(p => {
+        const m = p.match(/(id|sku|code)[:=]\s*(\S+)/i);
+        if (m) obj.id = m[2];
+        const m2 = p.match(/(name|title|product)[:=]\s*(.+)/i);
+        if (m2) obj.name = m2[2];
+        const m3 = p.match(/(price|cost|цена)[:=]\s*([\d.,]+)/i);
+        if (m3) obj.price = m3[2];
+      });
+      // Если нет пар, попробуем выделить числа как цену и первые слова как имя
+      if (!obj.name && pairs.length === 1) {
+        const m = text.match(/([\d,.]{1,})/);
+        if (m) {
+          obj.price = m[1];
+          obj.name = text.replace(m[0],'').trim();
+        }
+      }
+      if (obj.id || obj.name || obj.price) return obj;
+      return null;
+    }
+
+    function fillInputs(p) { nameInput.value = p.name || ''; idInput.value = p.id || ''; priceInput.value = p.price || ''; }
+
+    function showToast(msg) { console.log(msg); /* можно очистить на UI если нужно */ }
+
+    // Сохранение в localStorage
+    function loadDB() {
+      try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]'); }
+      catch(e){return []}
+    }
+    function saveDB(db) { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); }
+
+    function refreshList(filter=''){
+      const db = loadDB();
+      const q = filter.trim().toLowerCase();
+      listEl.innerHTML = '';
+      db.filter(item => {
+        if (!q) return true;
+        return (item.name && item.name.toLowerCase().includes(q)) || (item.id && item.id.toLowerCase().includes(q));
+      }).forEach(item => {
+        const div = document.createElement('div'); div.className='item';
+        div.innerHTML = `<div class="meta"><div class="small"><strong>${escapeHtml(item.name||'—')}</strong></div><div class="muted">ID: ${escapeHtml(item.id||'—')} • Цена: ${escapeHtml(item.price||'—')}</div></div><div class="actions"><button class="secondary" data-id="${item.id}">Копировать</button><button data-del="${item.id}">Удалить</button></div>`;
+        listEl.appendChild(div);
+      });
+      // присвоение событий
+      listEl.querySelectorAll('button').forEach(btn => {
+        if (btn.dataset.id !== undefined) btn.addEventListener('click', e=>{navigator.clipboard.writeText(serializeProductById(btn.dataset.id)); showToast('Скопировано');});
+        if (btn.dataset.del !== undefined) btn.addEventListener('click', e=>{deleteById(btn.dataset.del);});
+      });
+    }
+
+    function deleteById(id){
+      let db = loadDB(); db = db.filter(i=>i.id !== id); saveDB(db); refreshList(searchInput.value);
+    }
+
+    function serializeProductById(id){
+      const db = loadDB(); const it = db.find(x=>x.id===id); return it? `${it.id}\t${it.name}\t${it.price}` : '';
+    }
+
+    function escapeHtml(s){ if(!s) return ''; return String(s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+    saveBtn.addEventListener('click', ()=>{
+      const n = nameInput.value.trim(); const id = idInput.value.trim(); const pr = priceInput.value.trim();
+      if (!n && !id) { alert('Пожалуйста заполните хотя бы имя или ID.'); return; }
+      const db = loadDB();
+      // если id уже есть — обновим
+      const now = new Date().toISOString();
+      if (id) {
+        const idx = db.findIndex(x=>x.id===id);
+        if (idx >= 0) { db[idx] = {id, name:n, price:pr, updatedAt:now}; }
+        else db.unshift({id, name:n, price:pr, createdAt:now});
+      } else {
+        // сгенерируем id
+        const gen = 'local-'+Math.random().toString(36).slice(2,9);
+        db.unshift({id:gen, name:n, price:pr, createdAt:now});
+      }
+      saveDB(db); refreshList(searchInput.value); showToast('Сохранено');
+      // очистить
+      nameInput.value=''; idInput.value=''; priceInput.value='';
+    });
+
+    exportBtn.addEventListener('click', ()=>{
+      const db = loadDB();
+      if (!db.length) { alert('База пустая. Сначала сохраните товары.'); return; }
+      // формируем текст
+      const lines = db.map(it => `ID: ${it.id}\tName: ${it.name}\tPrice: ${it.price}`);
+      const blob = new Blob([lines.join('\n')], {type: 'text/plain;charset=utf-8'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a'); a.href = url; a.download = 'products.txt'; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+    });
+
+    clearAllBtn.addEventListener('click', ()=>{
+      if (!confirm('Удалить все сохранённые товары?')) return; localStorage.removeItem(STORAGE_KEY); refreshList();
+    });
+
+    searchInput.addEventListener('input', ()=>refreshList(searchInput.value));
+
+    // Режимы
+    modeQrBtn.addEventListener('click', ()=>{ setMode('qr'); });
+    modeOcrBtn.addEventListener('click', ()=>{ setMode('ocr'); });
+
+    function setMode(m){
+      if (m===currentMode) return;
+      currentMode = m;
+      if (m==='qr') { modeQrBtn.classList.remove('secondary'); modeOcrBtn.classList.add('secondary'); if (qrScanner) qrScanner.start(); }
+      else { modeOcrBtn.classList.remove('secondary'); modeQrBtn.classList.add('secondary'); if (qrScanner) qrScanner.stop(); }
+      showToast('Режим: '+m);
+    }
+
+    // Поиск камерой: если QR найдёт — откроет/заполнит; если OCR — попробует найти по тексту
+    scanFindBtn.addEventListener('click', async ()=>{
+      if (currentMode === 'qr') {
+        alert('Переключитесь на режим "Сканировать QR" и поднесите QR к камере. Если QR содержит JSON с id/name/price, поле заполнится.');
+        return;
+      }
+      // OCR путь: снимем кадр и распознаем
+      await snapAndRecognize(true);
+    });
+
+    // Снимок кадра и распознавание через Tesseract
+    async function snapAndRecognize(findOnly=false){
+      if (!video.srcObject) { await startCamera(); }
+      canvas.width = video.videoWidth; canvas.height = video.videoHeight; ctx.drawImage(video,0,0,canvas.width,canvas.height);
+      canvas.toBlob(async function(blob){
+        try {
+          showToast('Запущено распознавание OCR — это может занять несколько секунд...');
+          const { data: { text } } = await Tesseract.recognize(blob, 'rus+eng');
+          const parsed = parseProductText(text);
+          if (parsed && (parsed.id || parsed.name || parsed.price)) {
+            fillInputs(parsed);
+            if (findOnly) {
+              // попробуем найти в БД по id или имени
+              const db = loadDB();
+              const found = db.find(it => (parsed.id && it.id === parsed.id) || (parsed.name && it.name && it.name.toLowerCase().includes(parsed.name.toLowerCase())));
+              if (found) {
+                alert(`Найден в базе:\nID: ${found.id}\nName: ${found.name}\nPrice: ${found.price}`);
+                return;
+              } else {
+                alert('Распознано, но совпадений в локальной базе не найдено. Заполните поля и нажмите Сохранить.');
+              }
+            } else {
+              showToast('OCR: найдено и заполнено');
+            }
+          } else {
+            alert('Не удалось извлечь структуру товара из распознанного текста. Текст распознавания:\n\n' + text);
+          }
+        } catch(e){ alert('OCR ошибка: '+e.message); }
+      }, 'image/jpeg', 0.9);
+    }
+
+    // При загрузке страницы стартуем камеру и список
+    window.addEventListener('load', async ()=>{
+      refreshList();
+      try { await startCamera(); } catch(e){}
+    });
+
+    // Прерываем поток когда уходим со страницы
+    window.addEventListener('beforeunload', ()=>stopCamera());
+
+    // Попробуем включить автоматическое чтение QR, если библиотека поддерживает
+    (async ()=>{
+      // QR-scanner автоматически использует камеру когда start() вызывается
+    })();
+
+    // Удобная функция: при клике на элемент списка — заполняем поля
+    listEl.addEventListener('click', (e)=>{
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      // handled above
+    });
+
+    // Простой парсер для случаев, когда текст содержит 'ID 12345' 'Цена 123'
+    // Уже реализован в parseProductText
+
+    // Если пользователь хочет скачать current entry как файл
+    document.addEventListener('keydown', (e)=>{
+      if (e.key === 's' && (e.ctrlKey || e.metaKey)){
+        e.preventDefault(); exportBtn.click();
+      }
+    });
+  </script>
+</body>
+</html>
